@@ -5,14 +5,16 @@ name: Decrypt Dev Tools APK
 #   1. static: our apk_decrypt.py + dump_dex.py (carve + repair), both versions
 #   2. static: jadx decompile of whatever dex is found
 #   3. static: libjiagu.so strings / .jgapp inspection
-#   4. runtime: run 9.1.2 on an arm64-v8a emulator (the APKs are ARM-only
-#      in lib/ — libjiagu_x86.so lives in assets/, NOT lib/, so the
-#      x86_64 emulator refused to install them: INSTALL_FAILED_NO_MATCHING_ABIS
-#      in run 7. The google_apis x86_64 image has no ARM translation, and the
-#      playstore image that has it is a user build with no adb root, which
-#      would kill Frida + /proc mem carve. So: arm64-v8a emulator, native
-#      ABI, userdebug so adb root works. TCG ARM emulation is slow, so the
-#      boot timeout is 1800s and sleeps are longer.)
+#   4. runtime: run 9.1.2 on an arm64-v8a emulator on macos-14 (Apple
+#      Silicon host, HVF acceleration). MISTAKES FIXED 2026-12-07:
+#      - ubuntu-latest + arm64-v8a = TCG software emulation, no KVM:
+#        emulator never booted in run 8 (stuck 22+ min, boot timeout 1800s).
+#      - x86_64 emulator can never install these APKs: lib/ is ARM-only,
+#        libjiagu_x86.so lives in assets/, NOT lib/ — INSTALL_FAILED_NO_MATCHING_ABIS in run 7.
+#      - Frida latest (17.x) is incompatible with hluwa FRIDA-DEXDump (2023):
+#        pin frida-tools / frida-server to 16.7.19.
+#      - No job timeout before: jobs hung for hours. Now timeout-minutes: 60.
+#      - memcarve never stopped the app: /proc/pid/mem reads race. Now SIGSTOP before carve.
 #      Let libjiagu.so decrypt the dex in memory, dump with FRIDA-DEXDump.
 #   5. runtime: same for 7.4.0 (same .jgapp, same protection) on the
 #      arm64-v8a emulator. Dump with FRIDA-DEXDump, then fall back to
@@ -95,15 +97,9 @@ jobs:
           if-no-files-found: warn
 
   runtime-dump:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
     needs: static-decrypt
-    # GitHub-hosted Linux runners have no KVM, so the emulator runner
-    # launches with -accel off. Modern emulator versions refuse that
-    # unless TCG software emulation is explicitly forced (run 47826760183
-    # failed with "Software CPU emulation (-accel off) is not supported...
-    # set ANDROID_I_WANT_MY_TCG=yes"). TCG is slow, so allow a longer boot.
-    env:
-      ANDROID_I_WANT_MY_TCG: "yes"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -114,8 +110,7 @@ jobs:
 
       - name: Install Frida tools
         run: |
-          pip install frida-tools
-          pip install objection || true
+          pip install "frida-tools==16.7.19" "frida==16.7.19"
 
       - name: Run app on emulator and dump dex from memory
         uses: reactivecircus/android-emulator-runner@v2
@@ -124,7 +119,7 @@ jobs:
           target: google_apis
           arch: arm64-v8a
           profile: pixel_4
-          emulator-boot-timeout: 1800
+          emulator-boot-timeout: 600
           script: |
             set -x
             adb install -r DevTools_9.1.2-gp.apk || adb install DevTools_9.1.2-gp.apk
@@ -133,9 +128,7 @@ jobs:
             git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
             # start frida-server on the emulator (arm64 build: the app
             # process is ARM64 on this emulator)
-            FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
-            if [ -z "$FRIDA_VER" ]; then FRIDA_VER=17.31.0; fi
-            echo "frida latest: $FRIDA_VER"
+            FRIDA_VER=16.7.19
             wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-arm64.xz" -O /tmp/frida.xz || true
             if [ -f /tmp/frida.xz ]; then
               xz -d /tmp/frida.xz
@@ -149,7 +142,7 @@ jobs:
               cd /tmp/dexdump
               python3 main.py -o /tmp/out_runtime || python3 main.py || true
               ls -lh /tmp/out_runtime 2>/dev/null || true
-              cp -r /tmp/out_runtime/* /home/runner/work/*/out/runtime/ 2>/dev/null || cp -r /tmp/out_runtime/* $GITHUB_WORKSPACE/out/runtime/ 2>/dev/null || true
+              cp -r /tmp/out_runtime/* $GITHUB_WORKSPACE/out/runtime/ 2>/dev/null || true
             else
               echo "frida-server download failed, skipping runtime dump"
             fi
@@ -164,13 +157,9 @@ jobs:
           if-no-files-found: warn
 
   runtime-dump-740-arm64:
-    # Dev Tools 7.4.0 on the arm64-v8a emulator (native ABI; see header
-    # comment — the x86_64 emulator could not even install it). Same
-    # .jgapp, same protection. Try FRIDA-DEXDump first, then carve dex
-    # straight out of /proc/<pid>/mem once the app has decrypted it.
-    runs-on: ubuntu-latest
-    env:
-      ANDROID_I_WANT_MY_TCG: "yes"
+    # Dev Tools 7.4.0 on the arm64-v8a emulator on macos-14 (see header).
+    runs-on: macos-14
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -181,8 +170,7 @@ jobs:
 
       - name: Install Frida tools
         run: |
-          pip install frida-tools
-          pip install objection || true
+          pip install "frida-tools==16.7.19" "frida==16.7.19"
 
       - name: Run 7.4.0 on arm64 emulator and dump dex from memory
         uses: reactivecircus/android-emulator-runner@v2
@@ -191,16 +179,14 @@ jobs:
           target: google_apis
           arch: arm64-v8a
           profile: pixel_4
-          emulator-boot-timeout: 1800
+          emulator-boot-timeout: 600
           script: |
             set -x
             mkdir -p out/runtime740
             adb install -r DevTools_7.4.0-gp.apk || adb install DevTools_7.4.0-gp.apk
             adb shell pm list packages | grep trinea || true
             git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
-            FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
-            if [ -z "$FRIDA_VER" ]; then FRIDA_VER=17.31.0; fi
-            echo "frida latest: $FRIDA_VER"
+            FRIDA_VER=16.7.19
             wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-arm64.xz" -O /tmp/frida.xz || true
             if [ -f /tmp/frida.xz ]; then
               xz -d /tmp/frida.xz
@@ -228,9 +214,12 @@ jobs:
             PID=$(adb shell pidof cn.trinea.android.developertools | tr -d '\r' | awk '{print $1}')
             echo "app pid: $PID"
             if [ -n "$PID" ]; then
+              adb shell "kill -STOP $PID" || true
+              sleep 2
               adb shell "cat /proc/$PID/maps" > /tmp/maps.txt || true
               cat /tmp/maps.txt | head -50 || true
               python3 scripts/memcarve.py /tmp/maps.txt "$PID" out/runtime740 || true
+              adb shell "kill -CONT $PID" || true
             else
               echo "app not running, skipping mem carve"
             fi
