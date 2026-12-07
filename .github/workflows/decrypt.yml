@@ -1,0 +1,142 @@
+name: Decrypt Dev Tools APK
+
+# Tries EVERY way to get the real dex out of Dev Tools 9.1.2-gp
+# (cn.trinea.android.developertools), which is Jiagu-protected:
+#   1. static: our apk_decrypt.py + dump_dex.py (carve + repair)
+#   2. static: jadx decompile of whatever dex is found
+#   3. static: libjiagu.so strings / .jgapp inspection
+#   4. runtime: run the app on an Android emulator, let libjiagu.so
+#      decrypt the dex in memory, then dump it with FRIDA-DEXDump
+#      (and BlackDex as a second runtime dumper)
+# Results are uploaded as artifacts, even if a step fails.
+#
+# How to run:
+#   - Push this repo to GitHub, go to Actions > Decrypt Dev Tools APK > Run workflow
+#   - Or: it runs automatically on every push to main.
+# The APK is already in this repo as DevTools_9.1.2-gp.apk.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  static-decrypt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tools
+        run: |
+          pip install cryptography
+          sudo apt-get update -y
+          sudo apt-get install -y unzip binutils file
+
+      - name: Show APK info
+        run: |
+          ls -lh DevTools_9.1.2-gp.apk
+          sha256sum DevTools_9.1.2-gp.apk
+          file DevTools_9.1.2-gp.apk
+          unzip -l DevTools_9.1.2-gp.apk | grep -i -E "jiagu|jgapp|classes|lib.*\.so" || true
+
+      - name: 1) Unified decrypt tool (NRB + ApkWall + dex carving)
+        run: |
+          mkdir -p out/static
+          python3 scripts/apk_decrypt.py DevTools_9.1.2-gp.apk out/static || true
+          ls -lhR out/static || true
+
+      - name: 2) Dex carving with --scan-so
+        run: |
+          python3 scripts/dump_dex.py DevTools_9.1.2-gp.apk out/static --scan-so || true
+          ls -lh out/static || true
+
+      - name: 3) libjiagu inspection
+        run: |
+          mkdir -p out/static
+          unzip -o -q DevTools_9.1.2-gp.apk "assets/*" -d out/extracted || true
+          unzip -p DevTools_9.1.2-gp.apk assets/.jgapp | od -An -tx1 > out/static/jgapp.txt || true
+          cat out/static/jgapp.txt || true
+          for so in out/extracted/assets/libjiagu*.so; do
+            echo "== $so ==" >> out/static/libjiagu_strings.txt
+            strings "$so" | grep -i -E "dex|decrypt|aes|rc4|xor|key|jiagu|stub" >> out/static/libjiagu_strings.txt || true
+          done
+          cat out/static/libjiagu_strings.txt | head -100 || true
+
+      - name: 4) jadx decompile (stub dex, whatever was found)
+        run: |
+          wget -q https://github.com/skylot/jadx/releases/download/v1.5.2/jadx-1.5.2.zip -O /tmp/jadx.zip
+          unzip -q /tmp/jadx.zip -d /tmp/jadx
+          /tmp/jadx/bin/jadx -d out/jadx out/static/*.dex || true
+          ls -lh out/jadx 2>/dev/null | head -30 || true
+
+      - name: Upload static results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static-decrypt-results
+          path: out/
+          if-no-files-found: warn
+
+  runtime-dump:
+    runs-on: ubuntu-latest
+    needs: static-decrypt
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Frida tools
+        run: |
+          pip install frida-tools
+          pip install objection || true
+
+      - name: Run app on emulator and dump dex from memory
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          target: google_apis
+          arch: x86_64
+          profile: pixel_4
+          script: |
+            set -x
+            adb install -r DevTools_9.1.2-gp.apk || adb install DevTools_9.1.2-gp.apk
+            adb shell pm list packages | grep trinea || true
+            # FRIDA-DEXDump: dumps dex from memory after Jiagu decrypts it
+            git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
+            # start frida-server on the emulator
+            FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
+            echo "frida latest: $FRIDA_VER"
+            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-x86_64.xz" -O /tmp/frida.xz || true
+            if [ -f /tmp/frida.xz ]; then
+              xz -d /tmp/frida.xz
+              adb push /tmp/frida-server-${FRIDA_VER}-android-x86_64 /data/local/tmp/frida-server
+              adb shell "chmod 755 /data/local/tmp/frida-server"
+              adb shell "/data/local/tmp/frida-server &"
+              sleep 5
+              adb shell am start -n cn.trinea.android.developertools/c.b.a || adb shell monkey -p cn.trinea.android.developertools -c android.intent.category.LAUNCHER 1 || true
+              sleep 20
+              mkdir -p out/runtime
+              cd /tmp/dexdump
+              python3 main.py -o /tmp/out_runtime || python3 main.py || true
+              ls -lh /tmp/out_runtime 2>/dev/null || true
+              cp -r /tmp/out_runtime/* /home/runner/work/*/out/runtime/ 2>/dev/null || cp -r /tmp/out_runtime/* $GITHUB_WORKSPACE/out/runtime/ 2>/dev/null || true
+            else
+              echo "frida-server download failed, skipping runtime dump"
+            fi
+            ls -lhR out/runtime 2>/dev/null || true
+
+      - name: Upload runtime results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-dump-results
+          path: out/runtime/
+          if-no-files-found: warn
