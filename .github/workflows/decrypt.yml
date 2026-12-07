@@ -5,14 +5,19 @@ name: Decrypt Dev Tools APK
 #   1. static: our apk_decrypt.py + dump_dex.py (carve + repair), both versions
 #   2. static: jadx decompile of whatever dex is found
 #   3. static: libjiagu.so strings / .jgapp inspection
-#   4. runtime: run 9.1.2 (arm64-only libjiagu) on an x86_64 emulator,
-#      let libjiagu.so decrypt the dex in memory, dump with FRIDA-DEXDump
-#   5. runtime: run 7.4.0 on an x86_64 emulator. 7.4.0 SHIPS
-#      libjiagu_x86.so / libjiagu_x64.so, so it runs NATIVELY on x86
-#      (no ARM translation). Same .jgapp, same protection. Dump with
-#      FRIDA-DEXDump, then fall back to carving the dex out of
-#      /proc/<pid>/mem after the app has decrypted it (the published
-#      winning route for this exact Jiagu build).
+#   4. runtime: run 9.1.2 on an arm64-v8a emulator (the APKs are ARM-only
+#      in lib/ — libjiagu_x86.so lives in assets/, NOT lib/, so the
+#      x86_64 emulator refused to install them: INSTALL_FAILED_NO_MATCHING_ABIS
+#      in run 7. The google_apis x86_64 image has no ARM translation, and the
+#      playstore image that has it is a user build with no adb root, which
+#      would kill Frida + /proc mem carve. So: arm64-v8a emulator, native
+#      ABI, userdebug so adb root works. TCG ARM emulation is slow, so the
+#      boot timeout is 1800s and sleeps are longer.)
+#      Let libjiagu.so decrypt the dex in memory, dump with FRIDA-DEXDump.
+#   5. runtime: same for 7.4.0 (same .jgapp, same protection) on the
+#      arm64-v8a emulator. Dump with FRIDA-DEXDump, then fall back to
+#      carving the dex out of /proc/<pid>/mem after the app has decrypted
+#      it (the published winning route for this exact Jiagu build).
 # Results are uploaded as artifacts, even if a step fails.
 #
 # How to run:
@@ -117,27 +122,29 @@ jobs:
         with:
           api-level: 29
           target: google_apis
-          arch: x86_64
+          arch: arm64-v8a
           profile: pixel_4
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 1800
           script: |
             set -x
             adb install -r DevTools_9.1.2-gp.apk || adb install DevTools_9.1.2-gp.apk
             adb shell pm list packages | grep trinea || true
             # FRIDA-DEXDump: dumps dex from memory after Jiagu decrypts it
             git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
-            # start frida-server on the emulator
+            # start frida-server on the emulator (arm64 build: the app
+            # process is ARM64 on this emulator)
             FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
+            if [ -z "$FRIDA_VER" ]; then FRIDA_VER=17.31.0; fi
             echo "frida latest: $FRIDA_VER"
-            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-x86_64.xz" -O /tmp/frida.xz || true
+            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-arm64.xz" -O /tmp/frida.xz || true
             if [ -f /tmp/frida.xz ]; then
               xz -d /tmp/frida.xz
-              adb push /tmp/frida-server-${FRIDA_VER}-android-x86_64 /data/local/tmp/frida-server
+              adb push /tmp/frida-server-${FRIDA_VER}-android-arm64 /data/local/tmp/frida-server
               adb shell "chmod 755 /data/local/tmp/frida-server"
               adb shell "/data/local/tmp/frida-server &"
               sleep 5
               adb shell am start -n cn.trinea.android.developertools/c.b.a || adb shell monkey -p cn.trinea.android.developertools -c android.intent.category.LAUNCHER 1 || true
-              sleep 20
+              sleep 60
               mkdir -p out/runtime
               cd /tmp/dexdump
               python3 main.py -o /tmp/out_runtime || python3 main.py || true
@@ -156,11 +163,11 @@ jobs:
           path: out/runtime/
           if-no-files-found: warn
 
-  runtime-dump-740-x86:
-    # Dev Tools 7.4.0 ships libjiagu_x86.so, so it runs NATIVELY on the
-    # x86_64 emulator (9.1.2 only has arm/arm64 libs). Same .jgapp, same
-    # protection. Try FRIDA-DEXDump first, then carve dex straight out of
-    # /proc/<pid>/mem once the app has decrypted it in memory.
+  runtime-dump-740-arm64:
+    # Dev Tools 7.4.0 on the arm64-v8a emulator (native ABI; see header
+    # comment — the x86_64 emulator could not even install it). Same
+    # .jgapp, same protection. Try FRIDA-DEXDump first, then carve dex
+    # straight out of /proc/<pid>/mem once the app has decrypted it.
     runs-on: ubuntu-latest
     env:
       ANDROID_I_WANT_MY_TCG: "yes"
@@ -177,14 +184,14 @@ jobs:
           pip install frida-tools
           pip install objection || true
 
-      - name: Run 7.4.0 on x86 emulator and dump dex from memory
+      - name: Run 7.4.0 on arm64 emulator and dump dex from memory
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 29
           target: google_apis
-          arch: x86_64
+          arch: arm64-v8a
           profile: pixel_4
-          emulator-boot-timeout: 900
+          emulator-boot-timeout: 1800
           script: |
             set -x
             mkdir -p out/runtime740
@@ -192,11 +199,12 @@ jobs:
             adb shell pm list packages | grep trinea || true
             git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
             FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
+            if [ -z "$FRIDA_VER" ]; then FRIDA_VER=17.31.0; fi
             echo "frida latest: $FRIDA_VER"
-            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-x86_64.xz" -O /tmp/frida.xz || true
+            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-arm64.xz" -O /tmp/frida.xz || true
             if [ -f /tmp/frida.xz ]; then
               xz -d /tmp/frida.xz
-              adb push /tmp/frida-server-${FRIDA_VER}-android-x86_64 /data/local/tmp/frida-server
+              adb push /tmp/frida-server-${FRIDA_VER}-android-arm64 /data/local/tmp/frida-server
               adb shell "chmod 755 /data/local/tmp/frida-server"
               adb shell "/data/local/tmp/frida-server &"
               sleep 5
@@ -204,7 +212,7 @@ jobs:
               echo "frida-server download failed, will rely on /proc mem carve"
             fi
             adb shell am start -n cn.trinea.android.developertools/c.b.a || adb shell monkey -p cn.trinea.android.developertools -c android.intent.category.LAUNCHER 1 || true
-            sleep 25
+            sleep 60
             adb shell pidof cn.trinea.android.developertools || true
             # 1) FRIDA-DEXDump
             if [ -d /tmp/dexdump ]; then
@@ -232,6 +240,6 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: runtime-740-x86-results
+          name: runtime-740-arm64-results
           path: out/runtime740/
           if-no-files-found: warn
