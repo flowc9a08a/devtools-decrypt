@@ -1,19 +1,24 @@
 name: Decrypt Dev Tools APK
 
-# Tries EVERY way to get the real dex out of Dev Tools 9.1.2-gp
-# (cn.trinea.android.developertools), which is Jiagu-protected:
-#   1. static: our apk_decrypt.py + dump_dex.py (carve + repair)
+# Tries EVERY way to get the real dex out of Dev Tools, which is
+# Jiagu-protected (cn.trinea.android.developertools):
+#   1. static: our apk_decrypt.py + dump_dex.py (carve + repair), both versions
 #   2. static: jadx decompile of whatever dex is found
 #   3. static: libjiagu.so strings / .jgapp inspection
-#   4. runtime: run the app on an Android emulator, let libjiagu.so
-#      decrypt the dex in memory, then dump it with FRIDA-DEXDump
-#      (and BlackDex as a second runtime dumper)
+#   4. runtime: run 9.1.2 (arm64-only libjiagu) on an x86_64 emulator,
+#      let libjiagu.so decrypt the dex in memory, dump with FRIDA-DEXDump
+#   5. runtime: run 7.4.0 on an x86_64 emulator. 7.4.0 SHIPS
+#      libjiagu_x86.so / libjiagu_x64.so, so it runs NATIVELY on x86
+#      (no ARM translation). Same .jgapp, same protection. Dump with
+#      FRIDA-DEXDump, then fall back to carving the dex out of
+#      /proc/<pid>/mem after the app has decrypted it (the published
+#      winning route for this exact Jiagu build).
 # Results are uploaded as artifacts, even if a step fails.
 #
 # How to run:
 #   - Push this repo to GitHub, go to Actions > Decrypt Dev Tools APK > Run workflow
 #   - Or: it runs automatically on every push to main.
-# The APK is already in this repo as DevTools_9.1.2-gp.apk.
+# The APKs are already in this repo: DevTools_9.1.2-gp.apk, DevTools_7.4.0-gp.apk.
 
 on:
   push:
@@ -39,21 +44,23 @@ jobs:
 
       - name: Show APK info
         run: |
-          ls -lh DevTools_9.1.2-gp.apk
-          sha256sum DevTools_9.1.2-gp.apk
-          file DevTools_9.1.2-gp.apk
-          unzip -l DevTools_9.1.2-gp.apk | grep -i -E "jiagu|jgapp|classes|lib.*\.so" || true
+          ls -lh DevTools_9.1.2-gp.apk DevTools_7.4.0-gp.apk
+          sha256sum DevTools_9.1.2-gp.apk DevTools_7.4.0-gp.apk
+          file DevTools_9.1.2-gp.apk DevTools_7.4.0-gp.apk
+          unzip -l DevTools_7.4.0-gp.apk | grep -i -E "jiagu|jgapp|classes|lib.*\.so" || true
 
       - name: 1) Unified decrypt tool (NRB + ApkWall + dex carving)
         run: |
           mkdir -p out/static
           python3 scripts/apk_decrypt.py DevTools_9.1.2-gp.apk out/static || true
-          ls -lhR out/static || true
+          python3 scripts/apk_decrypt.py DevTools_7.4.0-gp.apk out/static740 || true
+          ls -lhR out/static out/static740 || true
 
       - name: 2) Dex carving with --scan-so
         run: |
           python3 scripts/dump_dex.py DevTools_9.1.2-gp.apk out/static --scan-so || true
-          ls -lh out/static || true
+          python3 scripts/dump_dex.py DevTools_7.4.0-gp.apk out/static740 --scan-so || true
+          ls -lh out/static out/static740 || true
 
       - name: 3) libjiagu inspection
         run: |
@@ -147,4 +154,84 @@ jobs:
         with:
           name: runtime-dump-results
           path: out/runtime/
+          if-no-files-found: warn
+
+  runtime-dump-740-x86:
+    # Dev Tools 7.4.0 ships libjiagu_x86.so, so it runs NATIVELY on the
+    # x86_64 emulator (9.1.2 only has arm/arm64 libs). Same .jgapp, same
+    # protection. Try FRIDA-DEXDump first, then carve dex straight out of
+    # /proc/<pid>/mem once the app has decrypted it in memory.
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_I_WANT_MY_TCG: "yes"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Frida tools
+        run: |
+          pip install frida-tools
+          pip install objection || true
+
+      - name: Run 7.4.0 on x86 emulator and dump dex from memory
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          target: google_apis
+          arch: x86_64
+          profile: pixel_4
+          emulator-boot-timeout: 900
+          script: |
+            set -x
+            mkdir -p out/runtime740
+            adb install -r DevTools_7.4.0-gp.apk || adb install DevTools_7.4.0-gp.apk
+            adb shell pm list packages | grep trinea || true
+            git clone https://github.com/hluwa/FRIDA-DEXDump.git /tmp/dexdump || true
+            FRIDA_VER=$(curl -s https://api.github.com/repos/frida/frida/releases/latest | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
+            echo "frida latest: $FRIDA_VER"
+            wget -q "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-server-${FRIDA_VER}-android-x86_64.xz" -O /tmp/frida.xz || true
+            if [ -f /tmp/frida.xz ]; then
+              xz -d /tmp/frida.xz
+              adb push /tmp/frida-server-${FRIDA_VER}-android-x86_64 /data/local/tmp/frida-server
+              adb shell "chmod 755 /data/local/tmp/frida-server"
+              adb shell "/data/local/tmp/frida-server &"
+              sleep 5
+            else
+              echo "frida-server download failed, will rely on /proc mem carve"
+            fi
+            adb shell am start -n cn.trinea.android.developertools/c.b.a || adb shell monkey -p cn.trinea.android.developertools -c android.intent.category.LAUNCHER 1 || true
+            sleep 25
+            adb shell pidof cn.trinea.android.developertools || true
+            # 1) FRIDA-DEXDump
+            if [ -d /tmp/dexdump ]; then
+              cd /tmp/dexdump
+              python3 main.py -o /tmp/out_runtime740 || python3 main.py || true
+              ls -lh /tmp/out_runtime740 2>/dev/null || true
+              cp -r /tmp/out_runtime740/* $GITHUB_WORKSPACE/out/runtime740/ 2>/dev/null || true
+              cd $GITHUB_WORKSPACE
+            fi
+            # 2) /proc/<pid>/mem carve fallback (needs root; emulator allows adb root)
+            adb root || true
+            sleep 2
+            PID=$(adb shell pidof cn.trinea.android.developertools | tr -d '\r' | awk '{print $1}')
+            echo "app pid: $PID"
+            if [ -n "$PID" ]; then
+              adb shell "cat /proc/$PID/maps" > /tmp/maps.txt || true
+              cat /tmp/maps.txt | head -50 || true
+              python3 scripts/memcarve.py /tmp/maps.txt "$PID" out/runtime740 || true
+            else
+              echo "app not running, skipping mem carve"
+            fi
+            ls -lhR out/runtime740 2>/dev/null || true
+
+      - name: Upload 7.4.0 runtime results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-740-x86-results
+          path: out/runtime740/
           if-no-files-found: warn
